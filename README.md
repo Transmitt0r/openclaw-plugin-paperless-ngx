@@ -110,7 +110,7 @@ off or move where its local index file lives:
 
 ## Skills
 
-The plugin bundles one skill (`skills/paperless-search`) that OpenClaw picks up automatically once
+The plugin bundles one skill (`skills/paperless`) that OpenClaw picks up automatically once
 it's installed: on-demand document search and retrieval ("find my car insurance policy", "what's
 the policy number on that Allianz document"). Retrieval is the one workflow that looks the same for
 everyone, which is why it ships as part of the plugin.

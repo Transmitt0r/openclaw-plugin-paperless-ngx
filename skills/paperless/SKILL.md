@@ -1,5 +1,5 @@
 ---
-name: "paperless-search"
+name: "paperless"
 description: "Search the user's paperless-ngx documents by full-text OCR query. On-demand: find insurance, receipts, tax docs by year, etc."
 ---
 
