@@ -1,6 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 import type { OpenClawPluginApi, PluginLogger } from "openclaw/plugin-sdk/plugin-entry";
+import { isSecretRef } from "openclaw/plugin-sdk/secret-input";
+import { resolveSecretRefValues } from "openclaw/plugin-sdk/secret-ref-runtime";
 import type { PaperlessClientHandle } from "../client.js";
 import { EMBEDDING_PROVIDER_ID, EmbeddingProviderHandle } from "./embedding-provider.js";
 import { searchSemantic } from "./search.js";
@@ -12,22 +14,39 @@ import { DEFAULT_SEMANTIC_SEARCH_CONFIG, identitiesMatch } from "./types.js";
 export type SemanticSearchPluginConfig = {
   enabled?: boolean;
   indexPath?: string;
-  // node-llama-cpp is fully bundled by this plugin -- these only tune how
-  // it resolves/runs the model, not which provider/registry to use.
+  // Gemini's embeddings API is called directly over HTTP -- these only
+  // tune which model/key to use, not a provider/registry choice.
   embedding?: {
     modelPath?: string;
-    modelCacheDir?: string;
-    contextSize?: number;
+    // Plain string or a SecretRef object, same shape/resolution path as
+    // index.ts's top-level apiToken -- see resolveApiKey below.
+    apiKey?: unknown;
   };
 };
 
+// Mirrors index.ts's resolveApiToken (same SecretRef-or-plain-string
+// shape, same resolution libraries), but tolerant rather than throwing:
+// apiToken is a required field with no sensible "unset" behavior, whereas
+// a missing/unresolvable embedding.apiKey just means the semantic backend
+// stays unavailable (fail open) rather than a configuration error worth
+// failing plugin setup over.
+async function resolveApiKey(api: OpenClawPluginApi, value: unknown): Promise<string | undefined> {
+  if (value === undefined) return undefined;
+  if (!isSecretRef(value)) {
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+  }
+  const resolved = await resolveSecretRefValues([value], { config: api.config });
+  const [resolvedValue] = resolved.values();
+  return typeof resolvedValue === "string" && resolvedValue.length > 0 ? resolvedValue : undefined;
+}
+
 export type SemanticSearchHandle = {
   // False whenever the semantic backend couldn't come up for any reason
-  // (disabled by config, Node runtime without node:sqlite, sqlite-vec
-  // failed to load, the bundled node-llama-cpp model failed to
-  // resolve/load, ...). `search` still exists and is always safe to call
-  // -- it just always resolves to `[]`, which is exactly the pre-existing
-  // stub behavior paperless_search_documents already tolerates.
+  // (disabled by config, no embedding.apiKey configured, Node runtime
+  // without node:sqlite, sqlite-vec failed to load, ...). `search` still
+  // exists and is always safe to call -- it just always resolves to `[]`,
+  // which is exactly the pre-existing stub behavior
+  // paperless_search_documents already tolerates.
   available: boolean;
   search: (searchTerm: string | undefined, limit: number) => Promise<SemanticMatch[]>;
   dispose: () => Promise<void>;
@@ -50,8 +69,6 @@ function resolveConfig(raw: SemanticSearchPluginConfig | undefined): SemanticSea
     enabled: raw?.enabled ?? DEFAULT_SEMANTIC_SEARCH_CONFIG.enabled,
     indexPath,
     model: raw?.embedding?.modelPath ?? DEFAULT_SEMANTIC_SEARCH_CONFIG.model,
-    modelCacheDir: raw?.embedding?.modelCacheDir,
-    contextSize: raw?.embedding?.contextSize ?? DEFAULT_SEMANTIC_SEARCH_CONFIG.contextSize,
   };
 }
 
@@ -93,20 +110,34 @@ export function createSemanticSearchHandle(
     return Promise.resolve(unavailableHandle());
   }
 
-  return setup(api, clientHandlePromise, config, logger).catch((err) => {
-    logger.warn(
-      `semantic search: setup failed, falling back to lexical-only search: ${describe(err)}`,
-    );
-    return unavailableHandle();
-  });
+  return setup(api, clientHandlePromise, config, rawConfig?.embedding?.apiKey, logger).catch(
+    (err) => {
+      logger.warn(
+        `semantic search: setup failed, falling back to lexical-only search: ${describe(err)}`,
+      );
+      return unavailableHandle();
+    },
+  );
 }
 
 async function setup(
   api: OpenClawPluginApi,
   clientHandlePromise: Promise<PaperlessClientHandle>,
   config: SemanticSearchConfig,
+  rawApiKey: unknown,
   logger: PluginLogger,
 ): Promise<SemanticSearchHandle> {
+  // Checked before touching the filesystem at all: without a key there's
+  // nothing this backend can do, so there's no reason to create the index
+  // file/directory for a user who hasn't configured Gemini access yet.
+  const apiKey = await resolveApiKey(api, rawApiKey);
+  if (!apiKey) {
+    logger.warn(
+      "semantic search: no semanticSearch.embedding.apiKey configured, falling back to lexical-only search",
+    );
+    return unavailableHandle();
+  }
+
   const opened = await SemanticIndexStore.open(config.indexPath, config.dimensions);
   if (!opened.available) {
     logger.warn(
@@ -117,11 +148,9 @@ async function setup(
   const { store } = opened;
 
   const embeddingProvider = new EmbeddingProviderHandle({
+    apiKey,
     model: config.model,
     dimensions: config.dimensions,
-    idleUnloadMs: config.idleUnloadMs,
-    modelCacheDir: config.modelCacheDir,
-    contextSize: config.contextSize,
     logger,
   });
 

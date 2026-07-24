@@ -267,8 +267,13 @@ async function shapeDocumentList<T extends { all?: unknown; results?: unknown[] 
 // A plugin-owned semantic/embeddings-based vector index for this document
 // corpus lives in src/semantic/ -- its own local SQLite+sqlite-vec store,
 // not part of paperless-ngx's own REST API (paperless-ngx exposes no
-// retrieval-primitive API of its own). paperless_search_documents
-// is hybrid (lexical + semantic) internally, but the choice between search
+// retrieval-primitive API of its own). The index itself is local; the
+// embedding calls that populate and query it are not -- src/semantic/
+// calls Google's Gemini embeddings API directly over HTTP (see
+// src/semantic/embedding-provider.ts), so OCR content and search terms do
+// leave the machine when this is configured (an API key is required; see
+// the README). paperless_search_documents is hybrid (lexical + semantic)
+// internally, but the choice between search
 // *strategies* is never exposed to the model as a param or a separate
 // tool: we've directly observed this model not reliably preferring a
 // better tool/option even when told to (both in a tool's own description
@@ -289,8 +294,8 @@ async function shapeDocumentList<T extends { all?: unknown; results?: unknown[] 
 // `limit`. `handlePromise` resolves once (like PaperlessClientHandle) and
 // is reused for every call; it always resolves to *some* handle --
 // `available: false` when the semantic backend couldn't come up (disabled,
-// Node runtime without node:sqlite, sqlite-vec failed to load, no
-// embedding provider registered, ...) -- never rejects.
+// no Gemini API key configured, Node runtime without node:sqlite,
+// sqlite-vec failed to load, ...) -- never rejects.
 async function fetchSemanticMatches(
   handlePromise: Promise<SemanticSearchHandle>,
   searchTerm: string | undefined,

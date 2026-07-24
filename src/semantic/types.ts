@@ -46,10 +46,10 @@ export type ChunkHit = {
 // scheme and can't be mixed with new ones, so the index is wiped and
 // rebuilt from scratch instead. `providerId` is currently always
 // EMBEDDING_PROVIDER_ID from embedding-provider.ts (there's only one
-// embedding runtime, node-llama-cpp, bundled directly by this plugin) --
-// kept as its own field rather than folded away so a future change of
-// embedding runtime is still recognized as an identity change and
-// triggers a rebuild, the same as a model/dimensions change does.
+// embedding backend, Gemini's embeddings API) -- kept as its own field
+// rather than folded away so a future change of embedding backend is still
+// recognized as an identity change and triggers a rebuild, the same as a
+// model/dimensions change does.
 export type IndexIdentity = {
   providerId: string;
   model: string;
@@ -73,26 +73,15 @@ export function identitiesMatch(a: IndexIdentity, b: IndexIdentity): boolean {
 // envelope the architecture merely has to not fall over under.
 export type SemanticSearchConfig = {
   enabled: boolean;
-  // A node-llama-cpp model reference -- an `hf:` URI (resolved and cached
-  // by node-llama-cpp itself) or a local .gguf file path. There's no
-  // registry provider id anymore: this plugin bundles node-llama-cpp
-  // directly (see embedding-provider.ts) rather than resolving a "local"
-  // embedding provider through any shared host registry.
+  // A Gemini embeddings model id, e.g. "gemini-embedding-2" (no "models/"
+  // prefix -- embedding-provider.ts adds that when building the request
+  // body/URL). There's no local runtime to configure here: embedding calls
+  // are plain HTTP requests to Google's API (see embedding-provider.ts).
   model: string;
   dimensions: number;
   chunkTokens: number;
   chunkOverlap: number;
   indexPath: string;
-  // Where node-llama-cpp caches/resolves downloaded model files. Undefined
-  // defers to node-llama-cpp's own default cache directory.
-  modelCacheDir?: string;
-  // llama.cpp context size for the embedding context. node-llama-cpp's own
-  // default (4096) is plenty for chunk-sized text; exposed for tuning on
-  // very constrained hardware.
-  contextSize: number;
-  // How long the embedding model is allowed to sit warm in memory (~400-500MB
-  // RSS for EmbeddingGemma-300m) after its last use before being unloaded.
-  idleUnloadMs: number;
   // How often a background incremental sync pass runs.
   syncIntervalMs: number;
   // Upper bound on documents processed in a single sync pass, so one pass
@@ -100,28 +89,33 @@ export type SemanticSearchConfig = {
   // makes it safe to pick up the rest on the next pass.
   maxDocumentsPerSync: number;
   // Bounds concurrent embedBatch calls during sync (runWithConcurrency).
+  // Now a rate-limit/concurrency courtesy toward Gemini's API rather than a
+  // local-CPU-contention concern, but the knob (and its default) carries
+  // over unchanged.
   embedConcurrency: number;
   // Fail-open budget for a single query-time embed + KNN scan.
   queryTimeoutMs: number;
 };
 
-export const DEFAULT_SEMANTIC_SEARCH_CONFIG: Omit<
-  SemanticSearchConfig,
-  "indexPath" | "modelCacheDir"
-> = {
+export const DEFAULT_SEMANTIC_SEARCH_CONFIG: Omit<SemanticSearchConfig, "indexPath"> = {
   enabled: true,
-  // EmbeddingGemma-300m, CPU-only GGUF -- multilingual-trained (this
-  // archive is realistically mixed-language) and Matryoshka-trained (cheap
-  // truncation to `dimensions` below), unlike paperless-ngx's own bundled
-  // default (MiniLM-L6-v2: English-only, not MRL-trained). Resolved
-  // straight from this `hf:` URI by node-llama-cpp's own model resolver/
-  // downloader -- see embedding-provider.ts.
-  model: "hf:ggml-org/embeddinggemma-300m-qat-q8_0-GGUF/embeddinggemma-300m-qat-Q8_0.gguf",
-  dimensions: 256,
+  // Gemini's embeddings model. Chosen over local inference (an earlier
+  // design, EmbeddingGemma-300m via node-llama-cpp) after a live deployment
+  // showed a real embed call hanging and getting SIGKILLed: the reference
+  // box had ~376MB free RAM and zero swap, nowhere near enough headroom for
+  // a 300MB GGUF model + llama.cpp's own working set alongside everything
+  // else already running. A remote API call has no local memory footprint
+  // beyond the request/response payload.
+  model: "gemini-embedding-2",
+  // 768 is the smallest of Gemini's three supported outputDimensionality
+  // values (768/1536/3072 -- arbitrary values like the prior 256 default
+  // are rejected), chosen for the cheapest storage/scan cost of the
+  // supported set. Unlike node-llama-cpp, Gemini renormalizes truncated
+  // embeddings server-side, so no client-side Matryoshka
+  // truncate-and-renormalize step is needed here.
+  dimensions: 768,
   chunkTokens: 400,
   chunkOverlap: 80,
-  contextSize: 4096,
-  idleUnloadMs: 5 * 60_000,
   syncIntervalMs: 15 * 60_000,
   maxDocumentsPerSync: 200,
   embedConcurrency: 2,

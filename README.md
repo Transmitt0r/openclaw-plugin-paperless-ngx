@@ -67,15 +67,15 @@ There's deliberately no delete tool in this first pass.
 
 `paperless_search_documents` understands meaning, not just keywords — searching "car insurance"
 also finds a document whose text only ever says "Kfz-Haftpflichtversicherung". This happens
-automatically inside the existing `search` param; there's no separate tool or mode to choose. It's
-fully self-contained: this plugin bundles its own small local embedding model and runs it directly
-(no external service, no OCR text leaving your machine, and no other plugin or host config to
-install/touch to make it work). Because of that, installing this plugin pulls in a native module
-with a larger, platform-specific install step (it fetches a prebuilt binary for your machine; there's
-no compiler requirement in the common case). The index builds up in the background after install and
-fails open to today's keyword-only behavior if the embedding model can't start for any reason.
+automatically inside the existing `search` param; there's no separate tool or mode to choose.
 
-It's on by default. To turn it off or move where its local index file lives:
+This requires an API key and sends data off your machine: document OCR content and your search
+terms are sent to Google's Gemini API to be embedded. **Without a `semanticSearch.embedding.apiKey`
+configured, this stays off automatically** — `paperless_search_documents` silently falls back to
+today's keyword-only (lexical) behavior, the same way it fails open if Gemini is unreachable, rate
+limits you, or errors for any other reason.
+
+To turn it on, set an API key ([Google AI Studio](https://aistudio.google.com/apikey)):
 
 ```json
 {
@@ -84,12 +84,26 @@ It's on by default. To turn it off or move where its local index file lives:
       "paperless-ngx": {
         "config": {
           "semanticSearch": {
-            "enabled": false,
-            "indexPath": "/custom/path/semantic-index.db"
+            "embedding": {
+              "apiKey": "your-gemini-api-key"
+            }
           }
         }
       }
     }
+  }
+}
+```
+
+`semanticSearch.embedding.apiKey` accepts a [SecretRef](https://docs.openclaw.ai/cli/config) too,
+same as `apiToken` above. Once a key is set, the index builds up in the background; to turn it back
+off or move where its local index file lives:
+
+```json
+{
+  "semanticSearch": {
+    "enabled": false,
+    "indexPath": "/custom/path/semantic-index.db"
   }
 }
 ```

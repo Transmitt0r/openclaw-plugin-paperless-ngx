@@ -1,194 +1,136 @@
 import type { PluginLogger } from "openclaw/plugin-sdk/plugin-entry";
 
-// This plugin bundles node-llama-cpp directly (a real dependency in
-// package.json) rather than resolving a "local" embedding provider through
-// any shared OpenClaw host registry. That registry path was tried first
-// and abandoned: it requires installing and enabling a *separate* plugin
-// (the host's own llama.cpp provider), editing that plugin's own
-// (memory-core) config namespace as a side effect of wanting document
-// search, and depends on the host correctly activating a lazily-activated
-// plugin -- which a live production deployment showed does not reliably
-// happen for a long-running gateway process (a one-shot CLI invocation in
-// the same environment resolved the provider correctly; the persistent
-// gateway process never did, across multiple restarts). None of that is
-// this plugin's own logic to fix. Depending on node-llama-cpp directly
-// means "install this one plugin" is the whole story: no other plugin, no
-// cross-plugin config, no activation-timing dependency on the host.
-export const EMBEDDING_PROVIDER_ID = "node-llama-cpp";
+// This plugin calls Google's Gemini embeddings API directly (its own HTTP
+// client, no OpenClaw provider registry, no SDK dependency -- same "own
+// the dependency directly" principle as the node-llama-cpp attempt before
+// it, just over the network instead of a native binary). Local inference
+// (EmbeddingGemma-300m via node-llama-cpp) was tried and dropped: a live
+// deployment showed a real embed call hang and get SIGKILLed after 120s --
+// the reference box had ~376MB free RAM and zero swap, nowhere near enough
+// headroom for a 300MB GGUF model + llama.cpp's own working set alongside
+// everything else already running on that gateway. A remote API call has
+// no local memory footprint beyond the request/response payload, at the
+// cost of OCR content now leaving the machine for embedding (see the
+// README's Semantic search section) and needing an API key configured.
+export const EMBEDDING_PROVIDER_ID = "gemini";
 
-// The minimal slice of node-llama-cpp's API this module needs (getLlama()
-// for a backend instance, resolveModelFile() to fetch/locate a model from
-// an `hf:` URI or local path with its own on-disk cache, model.loadModel(),
-// model.createEmbeddingContext(), context.getEmbeddingFor()), mirrored from
-// how OpenClaw's own (now-abandoned, see above) local-embedding code drove
-// it. Derived from node-llama-cpp's own real types (`typeof import(...)`,
-// not a hand-copied interface) so a future node-llama-cpp upgrade that
-// actually changes this shape fails loudly at build time instead of
-// silently drifting.
-type NodeLlamaCppModule = Pick<typeof import("node-llama-cpp"), "getLlama" | "resolveModelFile">;
-type Llama = Awaited<ReturnType<NodeLlamaCppModule["getLlama"]>>;
-type LlamaModel = Awaited<ReturnType<Llama["loadModel"]>>;
-type LlamaEmbeddingContext = Awaited<ReturnType<LlamaModel["createEmbeddingContext"]>>;
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
-// Lazy (not top-level static) import -- the native module is only loaded
-// the first time semantic search actually needs to embed something, same
-// as the rest of this class's lazy-load behavior.
-async function importNodeLlamaCpp(): Promise<NodeLlamaCppModule> {
-  return import("node-llama-cpp");
-}
+// Same rationale as client.ts's DEFAULT_TIMEOUT_MS: without a bounded
+// deadline, a stalled network call hangs a sync pass (or a query-time
+// embed, though search.ts's own queryTimeoutMs is normally the tighter
+// bound there) indefinitely.
+const REQUEST_TIMEOUT_MS = 30_000;
+
+type EmbedContentResponse = { embedding?: { values?: number[] } };
+type BatchEmbedContentsResponse = { embeddings?: { values?: number[] }[] };
 
 export type EmbeddingProviderHandleOptions = {
+  apiKey: string;
   model: string;
   dimensions: number;
-  idleUnloadMs: number;
-  modelCacheDir?: string;
-  contextSize?: number;
   logger?: PluginLogger;
-  // Overridable for tests -- defaults to the real dynamic import above, so
-  // tests can inject a fake Llama/model/embedding-context without loading
-  // (or downloading) a real model.
-  loadModule?: () => Promise<NodeLlamaCppModule>;
+  // Overridable for tests -- defaults to the global fetch (same as
+  // client.ts uses for the paperless-ngx API), so tests can stub it
+  // instead of making a real network call.
+  fetchImpl?: typeof fetch;
 };
 
-// Lazily creates the embedding context on first use and unloads it again
-// after `idleUnloadMs` of inactivity. The local EmbeddingGemma-300m model
-// costs ~400-500MB RSS while loaded, which a 4GB reference box shouldn't
-// pay for while semantic search sits idle between searches/sync passes.
-//
-// EmbeddingGemma's native embedding width is 768; `dimensions` (256 by
-// default) is achieved by Matryoshka truncation -- node-llama-cpp has no
-// built-in output-dimensionality option for embeddings, so this class
-// truncates the raw vector to the first `dimensions` values and
-// L2-renormalizes it itself (truncateAndNormalize below). A Matryoshka-
-// trained model's leading dimensions remain a valid, independently-usable
-// embedding under cosine similarity once renormalized -- that's the whole
-// point of MRL training -- so this is not an approximation of a "real"
-// truncation strategy, it's the intended one.
+// A thin, stateless HTTP client for Gemini's embeddings API. Unlike the
+// node-llama-cpp-backed version this replaced, there's no local model to
+// lazily load or idle-unload -- every call is just a request/response, so
+// this class carries no warm-resource state at all. `unload`/`dispose`
+// are kept as no-ops purely so handle.ts's shutdown path doesn't need to
+// special-case "is there anything to dispose" between backends.
 export class EmbeddingProviderHandle {
   readonly model: string;
   readonly dimensions: number;
 
-  private readonly modelCacheDir: string | undefined;
-  private readonly contextSize: number | undefined;
-  private readonly idleUnloadMs: number;
+  private readonly apiKey: string;
   private readonly logger: PluginLogger | undefined;
-  private readonly loadModule: () => Promise<NodeLlamaCppModule>;
-
-  // Kept separate from `context` so an idle unload doesn't have to spin the
-  // native backend back up on next use, only reload the model + context --
-  // the Llama instance itself is a lightweight bindings handle, not the
-  // ~400-500MB of loaded model weights.
-  private llama: Llama | null = null;
-  private loadedModel: LlamaModel | null = null;
-  private context: LlamaEmbeddingContext | null = null;
-  private loadingPromise: Promise<LlamaEmbeddingContext> | null = null;
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly fetchImpl: typeof fetch;
 
   constructor(options: EmbeddingProviderHandleOptions) {
+    this.apiKey = options.apiKey;
     this.model = options.model;
     this.dimensions = options.dimensions;
-    this.modelCacheDir = options.modelCacheDir;
-    this.contextSize = options.contextSize;
-    this.idleUnloadMs = options.idleUnloadMs;
     this.logger = options.logger;
-    this.loadModule = options.loadModule ?? importNodeLlamaCpp;
+    this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
+  // Query-time embedding (models.embedContent) -- Gemini has no separate
+  // "query" vs. "document" input-type distinction the way some embedding
+  // APIs do; the same endpoint/shape is used for both embedQuery and each
+  // item of embedBatch.
   async embedQuery(text: string): Promise<number[]> {
-    const context = await this.ensureLoaded();
-    const embedding = await context.getEmbeddingFor(text);
-    return truncateAndNormalize(embedding.vector, this.dimensions);
+    const response = await this.request<EmbedContentResponse>(`${this.model}:embedContent`, {
+      model: `models/${this.model}`,
+      content: { parts: [{ text }] },
+      outputDimensionality: this.dimensions,
+    });
+    const values = response.embedding?.values;
+    if (!values) {
+      throw new Error("gemini embeddings: response missing embedding.values");
+    }
+    return values;
   }
 
+  // Document-time embedding, batched via models.batchEmbedContents (one
+  // request for the whole chunk batch) rather than N sequential
+  // embedContent calls.
   async embedBatch(texts: string[]): Promise<number[][]> {
-    const context = await this.ensureLoaded();
-    const vectors: number[][] = [];
-    // node-llama-cpp's embedding context has no batch-call API of its own
-    // (unlike the remote/registry embed providers this replaced) -- each
-    // call is one getEmbeddingFor(), issued sequentially against the one
-    // warm context rather than fanning out concurrent native calls.
-    for (const text of texts) {
-      const embedding = await context.getEmbeddingFor(text);
-      vectors.push(truncateAndNormalize(embedding.vector, this.dimensions));
-    }
-    return vectors;
-  }
-
-  private async ensureLoaded(): Promise<LlamaEmbeddingContext> {
-    this.scheduleIdleUnload();
-    if (this.context) return this.context;
-    if (this.loadingPromise) return this.loadingPromise;
-
-    this.loadingPromise = (async () => {
-      const { getLlama, resolveModelFile } = await this.loadModule();
-      const llama = this.llama ?? (await getLlama());
-      this.llama = llama;
-
-      const resolvedPath = await resolveModelFile(
-        this.model,
-        this.modelCacheDir ? { directory: this.modelCacheDir } : undefined,
+    if (texts.length === 0) return [];
+    const response = await this.request<BatchEmbedContentsResponse>(
+      `${this.model}:batchEmbedContents`,
+      {
+        requests: texts.map((text) => ({
+          model: `models/${this.model}`,
+          content: { parts: [{ text }] },
+          outputDimensionality: this.dimensions,
+        })),
+      },
+    );
+    const embeddings = response.embeddings;
+    if (!embeddings || embeddings.length !== texts.length) {
+      throw new Error(
+        `gemini embeddings: batch response had ${embeddings?.length ?? 0} embeddings for ${texts.length} inputs`,
       );
-      const loadedModel = await llama.loadModel({ modelPath: resolvedPath });
-      this.loadedModel = loadedModel;
+    }
+    return embeddings.map((embedding, index) => {
+      if (!embedding.values) {
+        throw new Error(`gemini embeddings: batch item ${index} missing values`);
+      }
+      return embedding.values;
+    });
+  }
 
-      return loadedModel.createEmbeddingContext(
-        this.contextSize !== undefined ? { contextSize: this.contextSize } : {},
+  // Propagates any non-2xx response (rate limit, auth failure, transient
+  // 5xx) as a thrown error rather than swallowing it -- fail-open is the
+  // caller's job (search.ts's try/catch+timeout for query-time embeds,
+  // sync.ts's per-document catch for document-time embeds), not this
+  // client's. No retry/backoff here by design for this first pass.
+  private async request<T>(pathSuffix: string, body: unknown): Promise<T> {
+    const response = await this.fetchImpl(`${GEMINI_API_BASE}/${pathSuffix}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": this.apiKey,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(
+        `gemini embeddings API error (${response.status} ${response.statusText}): ${detail}`,
       );
-    })();
-
-    try {
-      this.context = await this.loadingPromise;
-      return this.context;
-    } finally {
-      this.loadingPromise = null;
     }
+    return (await response.json()) as T;
   }
 
-  private scheduleIdleUnload(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => {
-      this.unload().catch((err) => {
-        this.logger?.warn(
-          `semantic search: idle-unload of embedding provider failed: ${String(err)}`,
-        );
-      });
-    }, this.idleUnloadMs);
-    // Node-only plugin; never let this timer keep the process alive.
-    this.idleTimer.unref?.();
-  }
-
-  // Frees the loaded model + embedding context (the ~400-500MB) but keeps
-  // the `Llama` backend handle itself so a subsequent embedQuery/embedBatch
-  // doesn't pay to reinitialize the native backend, only to reload the
-  // model.
-  async unload(): Promise<void> {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-    const context = this.context;
-    const model = this.loadedModel;
-    this.context = null;
-    this.loadedModel = null;
-    if (context?.dispose) await context.dispose();
-    if (model?.dispose) await model.dispose();
-  }
+  async unload(): Promise<void> {}
 
   async dispose(): Promise<void> {
     await this.unload();
   }
-}
-
-// Matryoshka truncation: keep the first `dimensions` values of the raw
-// (native-width) embedding vector and L2-renormalize so the truncated
-// vector is itself a unit vector -- cosine similarity over it stays
-// meaningful, matching how the store's KNN scan (vec_distance_cosine)
-// expects to compare vectors.
-function truncateAndNormalize(vector: readonly number[], dimensions: number): number[] {
-  const truncated = vector.slice(0, dimensions);
-  let sumOfSquares = 0;
-  for (const value of truncated) sumOfSquares += value * value;
-  const norm = Math.sqrt(sumOfSquares);
-  if (norm === 0) return truncated;
-  return truncated.map((value) => value / norm);
 }

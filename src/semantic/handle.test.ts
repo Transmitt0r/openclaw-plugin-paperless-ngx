@@ -51,19 +51,36 @@ describe("createSemanticSearchHandle", () => {
     ).resolves.toBeDefined();
   });
 
-  it("opens a real (in-memory) index and reports available: true when the runtime supports it", async () => {
+  it("resolves to an unavailable handle when no embedding.apiKey is configured", async () => {
+    // Without a key there's nothing the Gemini-backed embedding provider
+    // can do -- this is the "no external service will ever see your OCR
+    // content unless you opt in" fail-open path the README documents.
     const handle = await createSemanticSearchHandle(
       fakeApi({ baseUrl: "x", apiToken: "t", semanticSearch: { indexPath: ":memory:" } }),
       fakeClientHandlePromise(),
     );
+    expect(handle.available).toBe(false);
+    expect(await handle.search("term", 5)).toEqual([]);
+    await handle.dispose();
+  });
+
+  it("opens a real (in-memory) index and reports available: true given an apiKey", async () => {
+    const handle = await createSemanticSearchHandle(
+      fakeApi({
+        baseUrl: "x",
+        apiToken: "t",
+        semanticSearch: { indexPath: ":memory:", embedding: { apiKey: "test-gemini-key" } },
+      }),
+      fakeClientHandlePromise(),
+    );
     // node:sqlite + sqlite-vec are both available in this test environment
     // (verified directly in store.test.ts), so the index itself should
-    // come up. This never touches node-llama-cpp at all: search(undefined)
+    // come up. This never makes a real Gemini API call: search(undefined)
     // no-ops before ever reaching the embedding provider (see
     // search.test.ts's own no-op-on-empty-term coverage), and no sync pass
-    // is awaited here -- a real embed/load path is intentionally only
-    // exercised through embedding-provider.test.ts's injected fakes, never
-    // by loading a real model in this test suite.
+    // is awaited here -- a real embed call is intentionally only exercised
+    // through embedding-provider.test.ts's stubbed fetch, never a real
+    // network request in this test suite.
     expect(handle.available).toBe(true);
     expect(await handle.search(undefined, 5)).toEqual([]);
     await handle.dispose();

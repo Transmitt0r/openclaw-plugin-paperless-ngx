@@ -55,30 +55,27 @@ const configSchema = Type.Object({
             "content, so it never needs its own backup strategy beyond copying this one file.",
         }),
       ),
-      // This plugin bundles its own embedding runtime (node-llama-cpp)
-      // directly -- these only tune how it resolves/runs the model, not
-      // which provider or host subsystem to use.
+      // Gemini's embeddings API is called directly over HTTP -- see
+      // src/semantic/embedding-provider.ts. Without `apiKey`, the semantic
+      // index simply never comes up and paperless_search_documents stays
+      // lexical-only (fail open), same as any other unavailable-backend case.
       embedding: Type.Optional(
         Type.Object({
           modelPath: Type.Optional(
             Type.String({
-              description:
-                "Embedding model to use: an `hf:` URI (resolved and cached by node-llama-cpp itself) " +
-                "or a local .gguf file path. Defaults to EmbeddingGemma-300m.",
+              description: "Gemini embeddings model id to use. Defaults to gemini-embedding-2.",
             }),
           ),
-          modelCacheDir: Type.Optional(
-            Type.String({
+          // Same SecretRef-or-plain-string shape as the top-level apiToken
+          // above, resolved the same way (see resolveApiKey in
+          // src/semantic/handle.ts).
+          apiKey: Type.Optional(
+            Type.Union([Type.String(), Type.Object({}, { additionalProperties: true })], {
               description:
-                "Directory node-llama-cpp caches/resolves downloaded model files in. Defaults to " +
-                "node-llama-cpp's own default cache directory.",
-            }),
-          ),
-          contextSize: Type.Optional(
-            Type.Integer({
-              description:
-                "llama.cpp context size for the embedding context. Defaults to 4096 (node-llama-cpp's " +
-                "own default), which is plenty for chunk-sized text.",
+                "Gemini API key used to embed document content and search queries for semantic " +
+                "search, as a plain string or a SecretRef object. Required for semantic search to do " +
+                "anything -- OCR content is sent to Google's Gemini API to embed it. Without this, " +
+                "paperless_search_documents silently stays lexical-only.",
             }),
           ),
         }),

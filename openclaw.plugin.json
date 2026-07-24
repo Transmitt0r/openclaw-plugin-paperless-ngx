@@ -33,15 +33,11 @@
             "properties": {
               "modelPath": {
                 "type": "string",
-                "description": "Embedding model to use: an `hf:` URI (resolved and cached by node-llama-cpp itself) or a local .gguf file path. Defaults to EmbeddingGemma-300m."
+                "description": "Gemini embeddings model id to use. Defaults to gemini-embedding-2."
               },
-              "modelCacheDir": {
-                "type": "string",
-                "description": "Directory node-llama-cpp caches/resolves downloaded model files in. Defaults to node-llama-cpp's own default cache directory."
-              },
-              "contextSize": {
-                "type": "integer",
-                "description": "llama.cpp context size for the embedding context. Defaults to 4096 (node-llama-cpp's own default), which is plenty for chunk-sized text."
+              "apiKey": {
+                "type": ["string", "object"],
+                "description": "Gemini API key used to embed document content and search queries for semantic search, as a plain string or a SecretRef object. Required for semantic search to do anything -- OCR content is sent to Google's Gemini API to embed it. Without this, paperless_search_documents silently stays lexical-only."
               }
             }
           }
