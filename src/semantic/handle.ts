@@ -147,6 +147,26 @@ async function setup(
   }
   const { store } = opened;
 
+  // From here on, a thrown error must still close the already-open store
+  // before propagating -- otherwise the outer .catch() in
+  // createSemanticSearchHandle falls back to unavailableHandle() (a no-op
+  // dispose()) and the open SQLite handle/lock is never released.
+  try {
+    return setupWithOpenStore(store, config, apiKey, clientHandlePromise, api, logger);
+  } catch (err) {
+    store.close();
+    throw err;
+  }
+}
+
+function setupWithOpenStore(
+  store: SemanticIndexStore,
+  config: SemanticSearchConfig,
+  apiKey: string,
+  clientHandlePromise: Promise<PaperlessClientHandle>,
+  api: OpenClawPluginApi,
+  logger: PluginLogger,
+): SemanticSearchHandle {
   const embeddingProvider = new EmbeddingProviderHandle({
     apiKey,
     model: config.model,

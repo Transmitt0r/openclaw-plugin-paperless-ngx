@@ -88,12 +88,18 @@ export class SemanticIndexStore {
       return { available: false, reason: describeError(err) };
     }
 
+    // Declared outside the try block (not `const` inside it) so the catch
+    // below can still see and close a `db` that opened successfully but
+    // failed during a later step (e.g. ensureSchema hitting a disk-full or
+    // incompatible-on-disk-schema error) -- a `const` scoped to the try
+    // block would go out of reach in the catch, leaking the handle/lock.
+    let db: DatabaseSyncType | undefined;
     try {
       assertValidDimensions(dimensions);
       if (indexPath !== ":memory:") {
         ensureDir(path.dirname(indexPath));
       }
-      const db = new sqlite.DatabaseSync(indexPath, { allowExtension: true });
+      db = new sqlite.DatabaseSync(indexPath, { allowExtension: true });
       const vecResult = await loadSqliteVecExtension({ db });
       if (!vecResult.ok) {
         db.close();
@@ -106,6 +112,13 @@ export class SemanticIndexStore {
       store.ensureSchema(dimensions);
       return { available: true, store };
     } catch (err) {
+      // Best-effort cleanup -- a close-time error here shouldn't mask or
+      // replace the original failure being reported below.
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
       return { available: false, reason: describeError(err) };
     }
   }
