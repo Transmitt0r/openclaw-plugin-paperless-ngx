@@ -105,6 +105,23 @@ describe("EmbeddingProviderHandle", () => {
     });
   });
 
+  it("splits a batch larger than 100 items into multiple sequential requests", async () => {
+    const requestSizes: number[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { requests: unknown[] };
+      requestSizes.push(body.requests.length);
+      return jsonResponse({
+        embeddings: body.requests.map((_, i) => ({ values: [i] })),
+      });
+    });
+    const handle = makeHandle(fetchImpl);
+    const texts = Array.from({ length: 205 }, (_, i) => `chunk-${i}`);
+    const result = await handle.embedBatch(texts);
+
+    expect(requestSizes).toEqual([100, 100, 5]);
+    expect(result).toHaveLength(205);
+  });
+
   it("returns [] for an empty batch without making a request", async () => {
     const fetchImpl = stubFetch(() => {
       throw new Error("should not be called");

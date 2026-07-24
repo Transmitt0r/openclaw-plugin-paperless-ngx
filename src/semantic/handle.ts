@@ -35,18 +35,7 @@ async function resolveApiKey(api: OpenClawPluginApi, value: unknown): Promise<st
   if (!isSecretRef(value)) {
     return typeof value === "string" && value.length > 0 ? value : undefined;
   }
-  // TEMPORARY diagnostic: bound the SecretRef resolution call with a timeout
-  // so a hang (vs. a throw vs. a clean resolve) is distinguishable in logs.
-  const timeout = new Promise<never>((_, reject) =>
-    setTimeout(
-      () => reject(new Error("[diag] resolveSecretRefValues timed out after 10s")),
-      10_000,
-    ),
-  );
-  const resolved = await Promise.race([
-    resolveSecretRefValues([value], { config: api.config }),
-    timeout,
-  ]);
+  const resolved = await resolveSecretRefValues([value], { config: api.config });
   const [resolvedValue] = resolved.values();
   return typeof resolvedValue === "string" && resolvedValue.length > 0 ? resolvedValue : undefined;
 }
@@ -117,16 +106,7 @@ export function createSemanticSearchHandle(
     error: () => {},
   };
 
-  // TEMPORARY diagnostic logging -- pin down exactly where live setup
-  // stalls/fails silently before removing. Never logs the actual key.
-  logger.warn(
-    `semantic search: [diag] createSemanticSearchHandle called, enabled=${config.enabled}, ` +
-      `hasEmbeddingBlock=${rawConfig?.embedding !== undefined}, ` +
-      `hasApiKeyField=${rawConfig?.embedding?.apiKey !== undefined}`,
-  );
-
   if (!config.enabled) {
-    logger.warn("semantic search: [diag] disabled by config, returning unavailable");
     return Promise.resolve(unavailableHandle());
   }
 
@@ -147,13 +127,10 @@ async function setup(
   rawApiKey: unknown,
   logger: PluginLogger,
 ): Promise<SemanticSearchHandle> {
-  logger.warn("semantic search: [diag] setup() entered, resolving apiKey...");
-
   // Checked before touching the filesystem at all: without a key there's
   // nothing this backend can do, so there's no reason to create the index
   // file/directory for a user who hasn't configured Gemini access yet.
   const apiKey = await resolveApiKey(api, rawApiKey);
-  logger.warn(`semantic search: [diag] apiKey resolved, present=${!!apiKey}`);
   if (!apiKey) {
     logger.warn(
       "semantic search: no semanticSearch.embedding.apiKey configured, falling back to lexical-only search",
@@ -161,9 +138,7 @@ async function setup(
     return unavailableHandle();
   }
 
-  logger.warn("semantic search: [diag] opening store...");
   const opened = await SemanticIndexStore.open(config.indexPath, config.dimensions);
-  logger.warn(`semantic search: [diag] store open result, available=${opened.available}`);
   if (!opened.available) {
     logger.warn(
       `semantic search: index unavailable, falling back to lexical-only search: ${opened.reason}`,

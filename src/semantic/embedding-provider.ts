@@ -25,6 +25,13 @@ const REQUEST_TIMEOUT_MS = 30_000;
 type EmbedContentResponse = { embedding?: { values?: number[] } };
 type BatchEmbedContentsResponse = { embeddings?: { values?: number[] }[] };
 
+// Gemini's batchEmbedContents rejects a request with more than 100 items
+// (confirmed live: a document chunked into >100 pieces got a 400 "at most
+// 100 requests can be..." error). Split into sub-batches transparently
+// rather than surfacing that limit to callers -- sync.ts's per-document
+// chunk count has no reason to know or care about this API's own cap.
+const MAX_BATCH_SIZE = 100;
+
 export type EmbeddingProviderHandleOptions = {
   apiKey: string;
   model: string;
@@ -75,11 +82,22 @@ export class EmbeddingProviderHandle {
     return values;
   }
 
-  // Document-time embedding, batched via models.batchEmbedContents (one
-  // request for the whole chunk batch) rather than N sequential
-  // embedContent calls.
+  // Document-time embedding, batched via models.batchEmbedContents. Split
+  // into sub-batches of at most MAX_BATCH_SIZE (sequential, not
+  // concurrent -- sync.ts already bounds concurrency across documents via
+  // its own embedConcurrency, so a large single document doesn't also need
+  // to fan out multiple simultaneous requests against the same API key).
   async embedBatch(texts: string[]): Promise<number[][]> {
     if (texts.length === 0) return [];
+    const results: number[][] = [];
+    for (let start = 0; start < texts.length; start += MAX_BATCH_SIZE) {
+      const slice = texts.slice(start, start + MAX_BATCH_SIZE);
+      results.push(...(await this.embedBatchOnce(slice)));
+    }
+    return results;
+  }
+
+  private async embedBatchOnce(texts: string[]): Promise<number[][]> {
     const response = await this.request<BatchEmbedContentsResponse>(
       `${this.model}:batchEmbedContents`,
       {
