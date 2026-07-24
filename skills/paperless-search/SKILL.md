@@ -19,9 +19,10 @@ The user asks: "find my car insurance policy", "do I have a receipt for that Ike
    - A date → `created_from`/`created_to` (`YYYY-MM-DD`)
    - A tag → resolve to an id via `paperless_list_taxonomy(kind: "tag")` first, then pass `tag_id` (single tag filter)
 3. Zero results → broaden before giving up: fewer/different query terms (try synonyms, other likely languages, partial words), drop filters one at a time.
-4. Present results compactly — title, correspondent, date, doc id, `content_snippet`.
-5. Once you already know a candidate's document id (from step 1 or 4) and just need one specific detail from it — an amount, a policy number, a clause, a date — do NOT call `paperless_read_document` to read the whole thing. Use `paperless_search_document_content` instead: pattern-match the term you're actually looking for (e.g. for a total, try `pattern: "Gesamtbetrag|Betrag|Summe|Total"`). `paperless_get_document`'s `excerpt_search` works too for a single simple term. Reach for `paperless_read_document` only when you genuinely need to read a section of the document, not just extract one fact — it is not a shortcut for "I already know which document, now let me look inside it."
-6. Multiple plausible matches → list them for the user to pick, don't guess which one they meant.
+4. Present results compactly — title, correspondent, date, doc id, `content_snippet` — and always include the document's `url` as a clickable link. Every result carries one; never omit it or make the user ask for it separately.
+5. If a result's `content_snippet_start_line`/`content_snippet_end_line` are present (a semantic match), use them with `paperless_read_document` to jump straight to that section instead of reading from the start.
+6. Once you already know a candidate's document id (from step 1 or 4) and just need one specific detail from it — an amount, a policy number, a clause, a date — do NOT call `paperless_read_document` to read the whole thing. Use `paperless_search_document_content` instead: pattern-match the term you're actually looking for (e.g. for a total, try `pattern: "Gesamtbetrag|Betrag|Summe|Total"`). `paperless_get_document`'s `excerpt_search` works too for a single simple term. Reach for `paperless_read_document` only when you genuinely need to read a section of the document, not just extract one fact — it is not a shortcut for "I already know which document, now let me look inside it."
+7. Multiple plausible matches → list them for the user to pick, don't guess which one they meant.
 
 ## Safety rules
 
